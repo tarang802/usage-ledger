@@ -118,15 +118,20 @@ async function ingestLate(tx: Client, tenant: TenantContext, meterId: bigint, ev
   return { event_id: event.eventId, status: 'late_adjusted', period_id: period.id, billed_period_id: billed.id };
 }
 
-/** Reserve against the period's quota, if the meter has one. Returns the rollup shard to use. */
+/**
+ * Reserve against the period's quota, if the meter has one. Returns the rollup shard to
+ * use: the quota shard charged, or a random shard for unlimited meters, so a busy tenant's
+ * rollup is spread over the same number of rows as its quota.
+ */
 async function reserveQuota(ledger: Ledger, tx: Client, key: QuotaKey, qty: bigint): Promise<number> {
   const shards = await quotaShards(ledger, tx, key);
-  if (shards === 0) return 0; // unlimited meter
-  const ok =
-    ledger.config.quotaMode === 'atomic'
-      ? await reserveAtomic(tx, key, qty)
-      : await reserveNaive(tx, key, qty, ledger.config.naiveRaceWindowMs);
-  if (!ok) throw new QuotaExceeded();
+  if (shards === 0) return Math.floor(ledger.random() * ledger.config.quotaShards);
+  if (ledger.config.quotaMode === 'atomic') {
+    const shard = await reserveAtomic(tx, key, qty, shards, ledger.random);
+    if (shard === null) throw new QuotaExceeded();
+    return shard;
+  }
+  if (!(await reserveNaive(tx, key, qty, ledger.config.naiveRaceWindowMs))) throw new QuotaExceeded();
   return 0;
 }
 

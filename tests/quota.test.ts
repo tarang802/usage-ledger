@@ -16,8 +16,8 @@ interface RaceOutcome {
  * The scenario from the spec: a 1000-unit quota with 990 already used, then `clients`
  * requests fired at once. Each asks for qtyOf(i) units.
  */
-async function race(mode: QuotaMode, clients: number, options: { raceWindowMs?: number; qtyOf?: (i: number) => bigint } = {}): Promise<RaceOutcome> {
-  const ledger = testLedger({ config: { quotaMode: mode, naiveRaceWindowMs: options.raceWindowMs ?? 0 }, poolMax: clients });
+async function race(mode: QuotaMode, clients: number, options: { raceWindowMs?: number; qtyOf?: (i: number) => bigint; shards?: number } = {}): Promise<RaceOutcome> {
+  const ledger = testLedger({ config: { quotaMode: mode, naiveRaceWindowMs: options.raceWindowMs ?? 0, quotaShards: options.shards ?? 1 }, poolMax: clients });
   try {
     const s = await seedTenant(ledger, { meters: [{ quotaQty: 1000n }] });
     const meter = s.meters[0]!;
@@ -66,6 +66,16 @@ describe('quota enforcement under concurrency', () => {
     expect(out.counterUsed).toBe(out.admitted);
     // Some 1-unit request always fits while any room is left, so the quota ends up full.
     expect(out.admitted).toBe(10n);
+  });
+
+  it('sharded counters stay exact, spilling across shards when one runs short', async () => {
+    // 1000 split over 8 shards of 125: the opening 990-unit event and the last ten units
+    // can only be served by taking from several shards at once.
+    const sizes = Array.from({ length: 100 }, (_, i) => BigInt((i % 3) + 1));
+    const out = await race('atomic', 100, { shards: 8, qtyOf: (i) => sizes[i]! });
+    expect(out.admitted).toBe(10n);
+    expect(out.ledgerQty).toBe(10n);
+    expect(out.counterUsed).toBe(10n);
   });
 
   it('the naive code under SERIALIZABLE is exact, at the cost of retries', async () => {

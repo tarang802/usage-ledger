@@ -12,6 +12,8 @@ import type { QuotaKey } from './key.js';
  * The same function is correct under SERIALIZABLE (see serializable.ts): the second writer
  * gets a serialization failure and retries with a fresh read.
  *
+ * Works on shard 0 only: run it with QUOTA_SHARDS=1.
+ *
  * raceWindowMs widens the gap between read and write so the race shows up reliably in a
  * test; production code has the same gap, just shorter.
  */
