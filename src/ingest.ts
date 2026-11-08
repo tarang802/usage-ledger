@@ -3,6 +3,10 @@ import { loadTenant, type TenantContext } from './catalog.js';
 import type { Ledger } from './ledger.js';
 import { parseInteger } from './money.js';
 import { ensurePeriodAt, type PeriodRow } from './periods.js';
+import { reserveAtomic } from './quota/atomic.js';
+import { QuotaExceeded, type QuotaKey } from './quota/key.js';
+import { reserveNaive } from './quota/naive_quota.js';
+import { runSerializable } from './quota/serializable.js';
 
 export type IngestStatus = 'accepted' | 'duplicate' | 'conflict' | 'rejected_quota' | 'late_adjusted' | 'rejected_invalid';
 
@@ -19,6 +23,8 @@ export interface IngestResult {
   status: IngestStatus;
   period_id?: bigint;
   reason?: string;
+  /** serializable mode: how many times the transaction was retried */
+  retries?: number;
 }
 
 export const MAX_BATCH = 1000;
@@ -47,14 +53,67 @@ export async function ingestEvent(ledger: Ledger, tenant: TenantContext, raw: un
   const period = await ensurePeriodAt(ledger, tenant, event.occurredAt);
   if (!period) return reject(ledger, tenant.id, raw, event.eventId, 'rejected_invalid', 'before_subscription_start');
 
-  return withTx(ledger.pool, (tx) => ingestInTx(tx, tenant, meterId, event, period));
+  const run = (tx: Client) => ingestInTx(ledger, tx, tenant, meterId, event, period);
+  try {
+    if (ledger.config.quotaMode === 'serializable') {
+      const { value, retries } = await runSerializable(ledger.pool, run, ledger.config.serializableMaxRetries, ledger.random);
+      return { ...value, retries };
+    }
+    return await withTx(ledger.pool, run);
+  } catch (err) {
+    if (err instanceof QuotaExceeded) return reject(ledger, tenant.id, raw, event.eventId, 'rejected_quota', 'quota_exceeded');
+    throw err;
+  }
 }
 
-async function ingestInTx(tx: Client, tenant: TenantContext, meterId: bigint, event: UsageEvent, period: PeriodRow): Promise<IngestResult> {
+/**
+ * One transaction: ledger insert, quota reservation, rollup. If the quota is short the
+ * whole transaction rolls back, so the ledger never holds an event the quota refused.
+ */
+async function ingestInTx(
+  ledger: Ledger,
+  tx: Client,
+  tenant: TenantContext,
+  meterId: bigint,
+  event: UsageEvent,
+  period: PeriodRow,
+): Promise<IngestResult> {
   const inserted = await insertEvent(tx, tenant.id, meterId, event, period.id, false);
   if (!inserted) return classifyExisting(tx, tenant.id, meterId, event);
-  await addToRollup(tx, tenant.id, meterId, period.id, 0, event.quantity);
+  const shard = await reserveQuota(ledger, tx, { tenantId: tenant.id, meterId, periodId: period.id }, event.quantity);
+  await addToRollup(tx, tenant.id, meterId, period.id, shard, event.quantity);
   return { event_id: event.eventId, status: 'accepted', period_id: period.id };
+}
+
+/** Reserve against the period's quota, if the meter has one. Returns the rollup shard to use. */
+async function reserveQuota(ledger: Ledger, tx: Client, key: QuotaKey, qty: bigint): Promise<number> {
+  const shards = await quotaShards(ledger, tx, key);
+  if (shards === 0) return 0; // unlimited meter
+  const ok =
+    ledger.config.quotaMode === 'atomic'
+      ? await reserveAtomic(tx, key, qty)
+      : await reserveNaive(tx, key, qty, ledger.config.naiveRaceWindowMs);
+  if (!ok) throw new QuotaExceeded();
+  return 0;
+}
+
+// Quota rows are created with their period and never added later, so the count is cacheable.
+const shardCounts = new WeakMap<Ledger, Map<string, number>>();
+
+async function quotaShards(ledger: Ledger, tx: Client, key: QuotaKey): Promise<number> {
+  let cache = shardCounts.get(ledger);
+  if (!cache) shardCounts.set(ledger, (cache = new Map()));
+  const k = `${key.tenantId}|${key.meterId}|${key.periodId}`;
+  const hit = cache.get(k);
+  if (hit !== undefined) return hit;
+  const { rows } = await tx.query<{ n: bigint }>(
+    'select count(*) as n from quotas where tenant_id = $1 and meter_id = $2 and period_id = $3',
+    [key.tenantId, key.meterId, key.periodId],
+  );
+  const n = Number(rows[0]!.n);
+  if (cache.size > 100_000) cache.clear();
+  cache.set(k, n);
+  return n;
 }
 
 /** INSERT ... ON CONFLICT DO NOTHING. False when the (tenant_id, event_id) already exists. */
