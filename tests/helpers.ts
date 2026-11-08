@@ -22,7 +22,7 @@ export interface MeterSpec {
   includedQty?: bigint;
   quotaQty?: bigint | null;
   priceUnitQty?: bigint;
-  tiers?: Tier[];
+  tiers?: readonly Tier[];
 }
 
 export interface Seeded {
@@ -37,6 +37,15 @@ export async function seedTenant(
   ledger: Ledger,
   options: { meters?: MeterSpec[]; anchor?: Date } = {},
 ): Promise<Seeded> {
+  return (await seedTenants(ledger, 1, options))[0]!;
+}
+
+/** n tenants sharing one fresh plan. */
+export async function seedTenants(
+  ledger: Ledger,
+  n: number,
+  options: { meters?: MeterSpec[]; anchor?: Date } = {},
+): Promise<Seeded[]> {
   const specs = options.meters ?? [{}];
   const meters: string[] = [];
   for (const _ of specs) {
@@ -55,9 +64,32 @@ export async function seedTenant(
       tiers: s.tiers ?? [{ upTo: null, unitPriceMicro: 10n }],
     })),
   });
-  const tenantId = uid('t');
-  await createTenant(ledger, { id: tenantId, name: tenantId, plan, periodAnchor: options.anchor ?? new Date('2026-01-01T00:00:00Z') });
-  return { tenantId, meters, tenant: await loadTenant(ledger.pool, tenantId) };
+  const out: Seeded[] = [];
+  for (let i = 0; i < n; i++) {
+    const tenantId = uid('t');
+    await createTenant(ledger, { id: tenantId, name: tenantId, plan, periodAnchor: options.anchor ?? new Date('2026-01-01T00:00:00Z') });
+    out.push({ tenantId, meters, tenant: await loadTenant(ledger.pool, tenantId) });
+  }
+  return out;
+}
+
+/** Midnight UTC on the 1st of last month: period 0 has ended and can be closed; period 1 is current. */
+export function lastMonthAnchor(now: Date = new Date()): Date {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
+}
+
+/** A timestamp inside last month (offsetMs from its start). */
+export function inLastMonth(offsetMs = 3_600_000, now: Date = new Date()): Date {
+  return new Date(lastMonthAnchor(now).getTime() + offsetMs);
+}
+
+export async function periodAt(ledger: Ledger, tenantId: string, at: Date): Promise<bigint> {
+  const { rows } = await ledger.pool.query<{ id: bigint }>(
+    'select id from billing_periods where tenant_id = $1 and start_at <= $2 and end_at > $2',
+    [tenantId, at],
+  );
+  if (!rows[0]) throw new Error('no period');
+  return rows[0].id;
 }
 
 export function event(meter: string, quantity: bigint | number | string, occurredAt: Date | string, eventId: string = uid('e')) {

@@ -1,5 +1,7 @@
 import { withTx, type Client } from './db/pool.js';
+import { lockNextOpenPeriod } from './adjustments.js';
 import { loadTenant, type TenantContext } from './catalog.js';
+import { failpoint } from './failpoints.js';
 import type { Ledger } from './ledger.js';
 import { parseInteger } from './money.js';
 import { ensurePeriodAt, type PeriodRow } from './periods.js';
@@ -22,6 +24,8 @@ export interface IngestResult {
   event_id: string | null;
   status: IngestStatus;
   period_id?: bigint;
+  /** late_adjusted: the open period whose invoice carries the adjustment */
+  billed_period_id?: bigint;
   reason?: string;
   /** serializable mode: how many times the transaction was retried */
   retries?: number;
@@ -35,6 +39,8 @@ export const MAX_BATCH = 1000;
  */
 export async function ingestBatch(ledger: Ledger, tenantId: string, events: unknown[]): Promise<IngestResult[]> {
   const tenant = await loadTenant(ledger.pool, tenantId);
+  // A late event is billed on the next open period; make sure the current one exists.
+  await ensurePeriodAt(ledger, tenant, ledger.now());
   const results: IngestResult[] = [];
   for (const raw of events) results.push(await ingestEvent(ledger, tenant, raw));
   return results;
@@ -69,6 +75,10 @@ export async function ingestEvent(ledger: Ledger, tenant: TenantContext, raw: un
 /**
  * One transaction: ledger insert, quota reservation, rollup. If the quota is short the
  * whole transaction rolls back, so the ledger never holds an event the quota refused.
+ *
+ * FOR SHARE on the period row orders this transaction against close (which takes FOR
+ * UPDATE): either the period is still open and close waits for this commit, or close has
+ * committed and the event becomes an adjustment on the next invoice.
  */
 async function ingestInTx(
   ledger: Ledger,
@@ -78,11 +88,34 @@ async function ingestInTx(
   event: UsageEvent,
   period: PeriodRow,
 ): Promise<IngestResult> {
+  const locked = await tx.query<{ status: string }>('select status from billing_periods where id = $1 for share', [period.id]);
+  if (locked.rows[0]!.status === 'closed') return ingestLate(tx, tenant, meterId, event, period);
+
   const inserted = await insertEvent(tx, tenant.id, meterId, event, period.id, false);
   if (!inserted) return classifyExisting(tx, tenant.id, meterId, event);
+  await failpoint('ingest.after_ledger_insert', tx);
   const shard = await reserveQuota(ledger, tx, { tenantId: tenant.id, meterId, periodId: period.id }, event.quantity);
+  await failpoint('ingest.after_quota', tx);
   await addToRollup(tx, tenant.id, meterId, period.id, shard, event.quantity);
+  await failpoint('ingest.before_commit', tx);
   return { event_id: event.eventId, status: 'accepted', period_id: period.id };
+}
+
+/**
+ * The event's period is closed and invoiced. Record the event in the ledger (marked late,
+ * so it stays deduplicated and auditable) and bill it as an adjustment on the next open
+ * period. The closed invoice is not touched, and closed periods do not count against quota.
+ */
+async function ingestLate(tx: Client, tenant: TenantContext, meterId: bigint, event: UsageEvent, period: PeriodRow): Promise<IngestResult> {
+  const billed = await lockNextOpenPeriod(tx, tenant.id, period.start_at);
+  const inserted = await insertEvent(tx, tenant.id, meterId, event, period.id, true);
+  if (!inserted) return classifyExisting(tx, tenant.id, meterId, event);
+  await tx.query(
+    `insert into adjustments (tenant_id, period_id, billed_period_id, meter_id, quantity_delta, reason, ref_event_id)
+     values ($1, $2, $3, $4, $5, 'late_event', $6)`,
+    [tenant.id, period.id, billed.id, meterId, event.quantity, event.eventId],
+  );
+  return { event_id: event.eventId, status: 'late_adjusted', period_id: period.id, billed_period_id: billed.id };
 }
 
 /** Reserve against the period's quota, if the meter has one. Returns the rollup shard to use. */

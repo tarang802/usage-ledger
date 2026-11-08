@@ -1,4 +1,7 @@
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
+import { createAdjustment } from './adjustments.js';
+import { closePeriod } from './close.js';
+import { getInvoice } from './invoice.js';
 import { createMeter, createPlan, createTenant, type PlanPriceInput } from './catalog.js';
 import { LedgerError } from './errors.js';
 import { ingestBatch, MAX_BATCH } from './ingest.js';
@@ -39,6 +42,26 @@ export function buildApp(ledger: Ledger, opts: { logger?: boolean } = {}): Fasti
   app.get('/v1/usage/summary', async (req) => {
     const q = req.query as { period_id?: string };
     return getUsageSummary(ledger, tenantOf(req), q.period_id === undefined ? undefined : idParam(q.period_id, 'period_id'));
+  });
+
+  app.post('/v1/periods/:id/close', async (req) => {
+    const { id } = req.params as { id: string };
+    return closePeriod(ledger, idParam(id, 'id'), tenantOf(req));
+  });
+
+  app.get('/v1/invoices/:id', async (req) => {
+    const { id } = req.params as { id: string };
+    return getInvoice(ledger, idParam(id, 'id'), tenantOf(req));
+  });
+
+  app.post('/admin/adjustments', async (req, reply) => {
+    const b = objectBody(req);
+    const delta = parseInteger(b.quantity_delta);
+    if (typeof b.tenant_id !== 'string' || typeof b.meter !== 'string' || typeof b.reason !== 'string' || delta === null || b.period_id === undefined) {
+      throw new LedgerError('invalid_body', 'tenant_id, period_id, meter, quantity_delta (integer) and reason are required');
+    }
+    const periodId = idParam(String(b.period_id), 'period_id');
+    return reply.status(201).send(await createAdjustment(ledger, { tenantId: b.tenant_id, periodId, meter: b.meter, quantityDelta: delta, reason: b.reason }));
   });
 
   app.post('/admin/meters', async (req, reply) => {

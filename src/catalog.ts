@@ -9,7 +9,7 @@ export interface PlanPriceInput {
   /** Hard cap per period; null means unlimited. */
   quotaQty: bigint | null;
   priceUnitQty: bigint;
-  tiers: Tier[];
+  tiers: readonly Tier[];
 }
 
 export interface TenantContext {
