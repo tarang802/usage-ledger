@@ -1,5 +1,6 @@
 import { createPool } from './db/pool.js';
 import { migrate } from './db/migrate.js';
+import { armFromEnv } from './failpoints.js';
 import { configFromEnv, createLedger } from './ledger.js';
 import { buildApp } from './server.js';
 
@@ -9,6 +10,7 @@ if (process.env.MIGRATE_ON_START === '1') {
   if (ran.length) console.log(`migrations applied: ${ran.join(', ')}`);
 }
 
+armFromEnv();
 const ledger = createLedger(pool, { config: configFromEnv() });
 const app = buildApp(ledger, { logger: true });
 

@@ -8,6 +8,7 @@ import { ingestBatch, MAX_BATCH } from './ingest.js';
 import type { Ledger } from './ledger.js';
 import { parseInteger } from './money.js';
 import { parseTiers, PriceError } from './rating.js';
+import { reconcile } from './reconcile.js';
 import { getUsageSummary } from './summary.js';
 
 /** JSON with bigints written as decimal strings, so no client ever sees a rounded integer. */
@@ -62,6 +63,11 @@ export function buildApp(ledger: Ledger, opts: { logger?: boolean } = {}): Fasti
     }
     const periodId = idParam(String(b.period_id), 'period_id');
     return reply.status(201).send(await createAdjustment(ledger, { tenantId: b.tenant_id, periodId, meter: b.meter, quantityDelta: delta, reason: b.reason }));
+  });
+
+  app.post('/admin/reconcile', async (req) => {
+    const b = (req.body ?? {}) as { rebuild?: unknown; tenant_id?: unknown };
+    return reconcile(ledger, { rebuild: b.rebuild === true, tenantId: typeof b.tenant_id === 'string' ? b.tenant_id : undefined });
   });
 
   app.post('/admin/meters', async (req, reply) => {
