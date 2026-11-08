@@ -13,8 +13,8 @@ import type { QuotaKey } from './key.js';
  *
  * Spill path (shards > 1, chosen shard short): lock every shard in ascending order and
  * take the quantity from whatever is left across them. A failed fast-path UPDATE holds no
- * lock, and all spillers lock in the same order, so spills cannot deadlock each other or
- * the fast path. The spill keeps the guarantee exact in the other direction too: a request
+ * lock and all spillers lock in the same order, yet deadlocks still occur under heavy
+ * contention; ingest retries the event transaction on 40P01, which is safe because nothing commits partially. The spill keeps the guarantee exact in the other direction too: a request
  * is refused only when the total remaining really is too small.
  */
 export async function reserveAtomic(tx: Queryable, key: QuotaKey, qty: bigint, shards = 1, random: () => number = Math.random): Promise<number | null> {
