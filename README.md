@@ -152,13 +152,17 @@ each other.
 
 At 200 clients the atomic update kept p99 at 1.7 s, against 8.2 s for SERIALIZABLE.
 
-**Hot row versus sharded counters** (one tenant, 16 clients x 50 events):
+**Hot row versus sharded counters** (one tenant, 50 events per client):
 
-| shards | events/s | p99 ms |
-| --- | --- | --- |
-| 1 | 97 | 649 |
-| 4 | 220 | 242 |
-| 16 | 275 | 137 |
+| shards | 16 clients: events/s | p99 ms | 64 clients: events/s | p99 ms |
+| --- | --- | --- | --- | --- |
+| 1 | 340 | 173 | 145 | 2010 |
+| 4 | 375 | 137 | 218 | 1513 |
+| 16 | 231 | 157 | 281 | 691 |
+
+Sharding pays off once contention is real. At 64 clients it doubles throughput and cuts p99
+by two thirds. At 16 clients one row is not yet the bottleneck, and 16 shards cost more
+(an extra savepoint round trip, more rows to touch) than they save.
 
 **Reconciler** (full recompute): 36 ms at 10k ledger rows, 98 ms at 100k, 540 ms at 1M.
 
