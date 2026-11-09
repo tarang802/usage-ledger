@@ -12,13 +12,21 @@ import type { QuotaKey } from './key.js';
  * so the quota can never pass its limit. With one shard this is the whole algorithm.
  *
  * Spill path (shards > 1, chosen shard short): lock every shard in ascending order and
- * take the quantity from whatever is left across them. A failed fast-path UPDATE holds no
- * lock and all spillers lock in the same order, yet deadlocks still occur under heavy
- * contention; ingest retries the event transaction on 40P01, which is safe because nothing commits partially. The spill keeps the guarantee exact in the other direction too: a request
- * is refused only when the total remaining really is too small.
+ * take the quantity from whatever is left across them. Every spiller locks in the same
+ * order, so spills cannot deadlock each other. The spill keeps the guarantee exact in the
+ * other direction too: a request is refused only when the total remaining really is too
+ * small.
+ *
+ * A failed fast-path UPDATE is NOT lock-free. Under READ COMMITTED, an UPDATE that waited
+ * for a concurrent writer locks the newest row version before re-checking its WHERE clause,
+ * and keeps that lock even when the re-check fails and nothing is updated. A spiller would
+ * then sweep 0..N while already holding shard `first`, out of order, and deadlock. So with
+ * more than one shard the fast path runs in a savepoint that is rolled back on failure,
+ * which releases the lock before the sweep.
  */
 export async function reserveAtomic(tx: Queryable, key: QuotaKey, qty: bigint, shards = 1, random: () => number = Math.random): Promise<number | null> {
   const first = shards === 1 ? 0 : Math.floor(random() * shards);
+  if (shards > 1) await tx.query('savepoint quota_fast_path');
   const res = await tx.query(
     `update quotas set used_qty = used_qty + $5
      where tenant_id = $1 and meter_id = $2 and period_id = $3 and shard = $4
@@ -27,6 +35,7 @@ export async function reserveAtomic(tx: Queryable, key: QuotaKey, qty: bigint, s
   );
   if (res.rowCount === 1) return first;
   if (shards === 1) return null;
+  await tx.query('rollback to savepoint quota_fast_path');
 
   const { rows } = await tx.query<{ shard: number; limit_qty: bigint; used_qty: bigint }>(
     `select shard, limit_qty, used_qty from quotas

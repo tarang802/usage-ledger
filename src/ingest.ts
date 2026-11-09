@@ -1,4 +1,4 @@
-import { pgCode, withTx, type Client } from './db/pool.js';
+import { withTx, type Client } from './db/pool.js';
 import { lockNextOpenPeriod } from './adjustments.js';
 import { loadTenant, type TenantContext } from './catalog.js';
 import { failpoint } from './failpoints.js';
@@ -65,26 +65,10 @@ export async function ingestEvent(ledger: Ledger, tenant: TenantContext, raw: un
       const { value, retries } = await runSerializable(ledger.pool, run, ledger.config.serializableMaxRetries, ledger.random);
       return { ...value, retries };
     }
-    return await withDeadlockRetry(() => withTx(ledger.pool, run));
+    return await withTx(ledger.pool, run);
   } catch (err) {
     if (err instanceof QuotaExceeded) return reject(ledger, tenant.id, raw, event.eventId, 'rejected_quota', 'quota_exceeded');
     throw err;
-  }
-}
-
-/**
- * The sharded spill path can still deadlock against other spills under heavy contention.
- * The event is a single transaction, so PostgreSQL aborting one side leaves nothing behind
- * and the event can simply run again.
- */
-async function withDeadlockRetry<T>(fn: () => Promise<T>, attempts = 10): Promise<T> {
-  for (let i = 1; ; i++) {
-    try {
-      return await fn();
-    } catch (err) {
-      if (pgCode(err) !== '40P01' || i >= attempts) throw err;
-      await new Promise((resolve) => setTimeout(resolve, Math.random() * 5 * i));
-    }
   }
 }
 

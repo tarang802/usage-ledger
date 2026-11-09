@@ -45,7 +45,13 @@ only after they end.
 With `QUOTA_SHARDS=N`, each period's quota and rollup are split over N rows. A reservation
 tries one random shard with the same conditional update. If that shard is short, it locks
 all shards in ascending order and takes what is left. Lock order is always quota shards
-(ascending), then rollup shard, and the reconciler's rebuild uses the same order. Even so,
-heavy contention on the spill path produces occasional `deadlock detected` errors (seen
-with 100 clients over 8 shards). The event is a single transaction, so ingest retries it on
-`40P01`, up to 10 times with jitter. The root cause is not yet pinned down.
+(ascending), then rollup shard. The reconciler's rebuild uses the same order.
+
+One trap here: a fast-path `UPDATE` that fails its condition is not lock-free. Under READ
+COMMITTED, an UPDATE that had to wait for a concurrent writer locks the newest row version
+before re-checking its `WHERE` clause, and keeps the lock even when the re-check fails. A
+spiller would then sweep the shards in order while already holding one out of order, and
+deadlock (PostgreSQL's deadlock report showed exactly that cycle, four spillers in the
+`FOR UPDATE` sweep). With more than one shard the fast path therefore runs in a savepoint
+that is rolled back on failure, releasing that lock before the sweep. The sharded test runs
+without any deadlock retry.
