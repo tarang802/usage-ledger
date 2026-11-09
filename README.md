@@ -1,5 +1,7 @@
 # usage-ledger
 
+[![ci](https://github.com/tarang802/usage-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/tarang802/usage-ledger/actions/workflows/ci.yml)
+
 The backend of a usage-based billing system on PostgreSQL. Applications report usage
 events: API calls, compute seconds, LLM tokens. usage-ledger does the following with them:
 
